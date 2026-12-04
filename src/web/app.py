@@ -1,5 +1,7 @@
 import asyncio
+import logging
 import os
+import threading
 import uuid
 from typing import Any, Dict, List, Optional
 
@@ -8,34 +10,46 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from src.audio import AVAILABLE_VOICES, EdgeTTSAudioGenerator
+from src.config import AppSettings
 from src.content import NICHE_PROMPTS, GeminiScriptGenerator
+from src.logging_config import configure_logging
 from src.media_fetcher import SmartMediaFetcher
-from src.models import ScriptResult, VideoConfig
+from src.models import ScriptResult, VideoConfig, YouTubeContentPackage
 from src.orchestrator import SocialMediaVideoStudio
 from src.video import MoviePyVideoComposer
+
+logger = logging.getLogger(__name__)
+
+_settings = AppSettings.from_env()
+configure_logging(
+    level=_settings.log_level,
+    json_format=_settings.log_json,
+    secrets=[s for s in (_settings.gemini_api_key, _settings.pexels_api_key) if s],
+)
 
 app = FastAPI(title="AllSocialMidia Web Studio")
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=_settings.web_cors_origins,
+    allow_credentials=False,
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type"],
 )
 
-os.makedirs("output", exist_ok=True)
-os.makedirs("assets/music", exist_ok=True)
-os.makedirs("assets/backgrounds", exist_ok=True)
+os.makedirs(_settings.output_dir, exist_ok=True)
+os.makedirs(os.path.join(_settings.assets_dir, "music"), exist_ok=True)
+os.makedirs(os.path.join(_settings.assets_dir, "backgrounds"), exist_ok=True)
 
-app.mount("/output", StaticFiles(directory="output"), name="output")
-app.mount("/assets", StaticFiles(directory="assets"), name="assets")
+app.mount("/output", StaticFiles(directory=_settings.output_dir), name="output")
+app.mount("/assets", StaticFiles(directory=_settings.assets_dir), name="assets")
 
-# In-memory storage for async job tracking
+# In-memory storage for async job tracking and cancellation events
 JOBS: Dict[str, Dict[str, Any]] = {}
+JOB_CANCEL_EVENTS: Dict[str, threading.Event] = {}
 
 
 class GenerateScriptRequest(BaseModel):
@@ -45,7 +59,7 @@ class GenerateScriptRequest(BaseModel):
 
 
 class PreviewAudioRequest(BaseModel):
-    text: str
+    text: str = Field(min_length=1, max_length=3000)
     voice: str = "pt-BR-AntonioNeural"
     rate: str = "+5%"
 
@@ -65,12 +79,12 @@ class ProduceVideoRequest(BaseModel):
     aspect_ratio: str = "9:16"
     highlight_color: str = "#FFE600"
     bgm_track: Optional[str] = "dark_stoic"
-    bgm_volume: float = 0.15
+    bgm_volume: float = Field(default=0.15, ge=0.0, le=1.0)
     progress_bar: bool = True
 
 
 class BatchProduceRequest(BaseModel):
-    count: int = 3
+    count: int = Field(default=3, ge=1, le=50)
     niche: str = "stoic_philosophy"
     voice: str = "pt-BR-AntonioNeural"
     aspect_ratio: str = "9:16"
@@ -79,12 +93,22 @@ class BatchProduceRequest(BaseModel):
 
 
 def get_studio() -> SocialMediaVideoStudio:
-    gemini_key = os.getenv("GEMINI_API_KEY")
-    pexels_key = os.getenv("PEXELS_API_KEY")
-
-    script_gen = GeminiScriptGenerator(api_key=gemini_key)
-    audio_gen = EdgeTTSAudioGenerator()
-    media_fetcher = SmartMediaFetcher(pexels_api_key=pexels_key)
+    settings = AppSettings.from_env()
+    script_gen = GeminiScriptGenerator(
+        api_key=settings.gemini_api_key,
+        model_name=settings.gemini_model,
+        max_retries=settings.max_retries,
+        retry_backoff_seconds=settings.retry_backoff_seconds,
+    )
+    audio_gen = EdgeTTSAudioGenerator(
+        default_voice=settings.default_voice,
+        max_retries=settings.max_retries,
+    )
+    media_fetcher = SmartMediaFetcher(
+        pexels_api_key=settings.pexels_api_key,
+        request_timeout=settings.request_timeout_seconds,
+        max_download_bytes=settings.max_download_bytes,
+    )
     video_comp = MoviePyVideoComposer()
 
     return SocialMediaVideoStudio(
@@ -99,8 +123,9 @@ def get_studio() -> SocialMediaVideoStudio:
 def get_meta():
     """Retorna nichos, vozes, músicas e formatos disponíveis."""
     music_files = []
-    if os.path.exists("assets/music"):
-        for f in os.listdir("assets/music"):
+    music_dir = os.path.join(_settings.assets_dir, "music")
+    if os.path.exists(music_dir):
+        for f in sorted(os.listdir(music_dir)):
             if f.endswith((".wav", ".mp3")):
                 name = os.path.splitext(f)[0]
                 if name not in music_files:
@@ -127,28 +152,46 @@ def get_meta():
 
 @app.post("/api/generate-script")
 def generate_script(req: GenerateScriptRequest):
-    gemini_key = os.getenv("GEMINI_API_KEY")
-    generator = GeminiScriptGenerator(api_key=gemini_key)
-    result = generator.generate(niche=req.niche, topic=req.topic, language=req.language)
+    settings = AppSettings.from_env()
+    generator = GeminiScriptGenerator(
+        api_key=settings.gemini_api_key,
+        model_name=settings.gemini_model,
+        max_retries=settings.max_retries,
+    )
+    package = generator.generate(niche=req.niche, topic=req.topic, language=req.language)
+    short = package.short_script
+    long = package.long_script
+
     return {
-        "niche": result.niche,
-        "topic": result.topic,
-        "hook": result.hook,
-        "body": result.body,
-        "cta": result.cta,
-        "full_text": result.full_text,
-        "title": result.title,
-        "description": result.description,
-        "hashtags": result.hashtags,
-        "b_roll_keywords": result.b_roll_keywords,
+        "niche": short.niche,
+        "topic": short.topic,
+        "hook": short.hook,
+        "body": short.body,
+        "cta": short.cta,
+        "full_text": short.full_text,
+        "title": short.title,
+        "description": short.description,
+        "hashtags": short.hashtags,
+        "b_roll_keywords": short.b_roll_keywords,
+        "long": {
+            "hook": long.hook,
+            "body": long.body,
+            "cta": long.cta,
+            "full_text": long.full_text,
+            "title": long.title,
+            "description": long.description,
+            "hashtags": long.hashtags,
+            "b_roll_keywords": long.b_roll_keywords,
+        },
     }
 
 
 @app.post("/api/preview-audio")
 def preview_audio(req: PreviewAudioRequest):
     audio_gen = EdgeTTSAudioGenerator()
-    preview_file = f"output/preview_{uuid.uuid4().hex[:8]}.mp3"
-    subs_file = f"output/preview_{uuid.uuid4().hex[:8]}.srt"
+    token = uuid.uuid4().hex[:8]
+    preview_file = os.path.join(_settings.output_dir, f"preview_{token}.mp3")
+    subs_file = os.path.join(_settings.output_dir, f"preview_{token}.srt")
 
     result = audio_gen.generate(
         text=req.text,
@@ -166,6 +209,8 @@ def preview_audio(req: PreviewAudioRequest):
 @app.post("/api/produce-video")
 async def produce_video(req: ProduceVideoRequest):
     job_id = uuid.uuid4().hex[:12]
+    cancel_event = threading.Event()
+    JOB_CANCEL_EVENTS[job_id] = cancel_event
     JOBS[job_id] = {
         "id": job_id,
         "status": "processing",
@@ -174,11 +219,11 @@ async def produce_video(req: ProduceVideoRequest):
         "result": None,
     }
 
-    asyncio.create_task(_run_produce_task(job_id, req))
+    asyncio.create_task(_run_produce_task(job_id, req, cancel_event))
     return {"job_id": job_id}
 
 
-async def _run_produce_task(job_id: str, req: ProduceVideoRequest):
+async def _run_produce_task(job_id: str, req: ProduceVideoRequest, cancel_event: threading.Event):
     def update_progress(stage: str, percent: int):
         if job_id in JOBS:
             JOBS[job_id]["stage"] = stage
@@ -191,16 +236,15 @@ async def _run_produce_task(job_id: str, req: ProduceVideoRequest):
         w, h = ratio_map.get(req.aspect_ratio, (1080, 1920))
 
         config = VideoConfig(
-            aspect_ratio=req.aspect_ratio,
+            aspect_ratio=req.aspect_ratio if req.aspect_ratio in ratio_map else "9:16",
             width=w,
             height=h,
             highlight_color=req.highlight_color,
-            bgm_track=req.bgm_track,
+            bgm_track=os.path.basename(req.bgm_track) if req.bgm_track else None,
             bgm_volume=req.bgm_volume,
             progress_bar=req.progress_bar,
         )
 
-        # Se o usuário enviou textos customizados do editor
         if req.hook and req.body:
             full = f"{req.hook} {req.body} {req.cta or ''}".strip()
             custom_script = ScriptResult(
@@ -212,13 +256,14 @@ async def _run_produce_task(job_id: str, req: ProduceVideoRequest):
                 full_text=full,
                 title=req.title or "Vídeo Viral",
                 description=req.description or full,
+                video_type="long" if config.aspect_ratio == "16:9" else "short",
                 hashtags=req.hashtags or ["#shorts", "#reels"],
                 b_roll_keywords=req.b_roll_keywords or ["dark aesthetic cinema", "motion dynamic"],
             )
-            # Sobrescrever gerador de script para este job
-            studio.script_gen.generate = lambda **kwargs: custom_script
+            custom_package = YouTubeContentPackage(short_script=custom_script, long_script=custom_script)
+            studio.script_gen.generate = lambda **kwargs: custom_package
 
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         result = await loop.run_in_executor(
             None,
             lambda: studio.produce_single_video(
@@ -227,26 +272,29 @@ async def _run_produce_task(job_id: str, req: ProduceVideoRequest):
                 voice=req.voice,
                 voice_rate=req.voice_rate,
                 config=config,
+                output_dir=_settings.output_dir,
                 progress_callback=update_progress,
+                cancel_event=cancel_event,
             ),
         )
-
-        rel_video = "/" + result.video_path
-        rel_meta = "/" + result.metadata_path
 
         JOBS[job_id]["status"] = "completed"
         JOBS[job_id]["progress"] = 100
         JOBS[job_id]["stage"] = "Vídeo finalizado!"
         JOBS[job_id]["result"] = {
-            "video_url": rel_video,
-            "metadata_url": rel_meta,
+            "video_url": "/" + result.video_path,
+            "metadata_url": "/" + result.metadata_path,
             "title": result.script.title,
             "description": result.script.description,
             "hashtags": result.script.hashtags,
             "duration": round(result.duration, 1),
             "full_text": result.script.full_text,
         }
+    except InterruptedError:
+        JOBS[job_id]["status"] = "cancelled"
+        JOBS[job_id]["stage"] = "Produção cancelada pelo usuário."
     except Exception as e:
+        logger.exception("Erro no job %s", job_id)
         JOBS[job_id]["status"] = "failed"
         JOBS[job_id]["stage"] = f"Erro: {str(e)}"
 
@@ -254,6 +302,8 @@ async def _run_produce_task(job_id: str, req: ProduceVideoRequest):
 @app.post("/api/produce-batch")
 async def produce_batch(req: BatchProduceRequest):
     batch_job_id = "batch_" + uuid.uuid4().hex[:8]
+    cancel_event = threading.Event()
+    JOB_CANCEL_EVENTS[batch_job_id] = cancel_event
     JOBS[batch_job_id] = {
         "id": batch_job_id,
         "status": "processing",
@@ -264,22 +314,22 @@ async def produce_batch(req: BatchProduceRequest):
         "total_count": req.count,
     }
 
-    asyncio.create_task(_run_batch_task(batch_job_id, req))
+    asyncio.create_task(_run_batch_task(batch_job_id, req, cancel_event))
     return {"job_id": batch_job_id}
 
 
-async def _run_batch_task(job_id: str, req: BatchProduceRequest):
+async def _run_batch_task(job_id: str, req: BatchProduceRequest, cancel_event: threading.Event):
     try:
         studio = get_studio()
         ratio_map = {"9:16": (1080, 1920), "16:9": (1920, 1080), "1:1": (1080, 1080)}
         w, h = ratio_map.get(req.aspect_ratio, (1080, 1920))
 
         config = VideoConfig(
-            aspect_ratio=req.aspect_ratio,
+            aspect_ratio=req.aspect_ratio if req.aspect_ratio in ratio_map else "9:16",
             width=w,
             height=h,
             highlight_color=req.highlight_color,
-            bgm_track=req.bgm_track,
+            bgm_track=os.path.basename(req.bgm_track) if req.bgm_track else None,
         )
 
         def batch_progress(current: int, total: int, msg: str):
@@ -289,7 +339,7 @@ async def _run_batch_task(job_id: str, req: BatchProduceRequest):
                 JOBS[job_id]["stage"] = msg
                 JOBS[job_id]["completed_count"] = current - 1
 
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         results = await loop.run_in_executor(
             None,
             lambda: studio.produce_batch(
@@ -297,29 +347,45 @@ async def _run_batch_task(job_id: str, req: BatchProduceRequest):
                 niche=req.niche,
                 voice=req.voice,
                 config=config,
+                output_dir=_settings.output_dir,
                 progress_callback=batch_progress,
+                cancel_event=cancel_event,
             ),
         )
 
-        items = []
-        for r in results:
-            items.append(
-                {
-                    "video_url": "/" + r.video_path,
-                    "title": r.script.title,
-                    "duration": round(r.duration, 1),
-                    "description": r.script.description,
-                    "hashtags": r.script.hashtags,
-                }
-            )
+        items = [
+            {
+                "video_url": "/" + r.video_path,
+                "title": r.script.title,
+                "duration": round(r.duration, 1),
+                "description": r.script.description,
+                "hashtags": r.script.hashtags,
+            }
+            for r in results
+        ]
 
-        JOBS[job_id]["status"] = "completed"
-        JOBS[job_id]["progress"] = 100
-        JOBS[job_id]["stage"] = f"Lote de {req.count} vídeos concluído!"
+        JOBS[job_id]["status"] = "cancelled" if cancel_event.is_set() else "completed"
+        JOBS[job_id]["progress"] = 100 if not cancel_event.is_set() else JOBS[job_id]["progress"]
+        JOBS[job_id]["stage"] = (
+            "Lote cancelado pelo usuário." if cancel_event.is_set() else f"Lote de {req.count} vídeos concluído!"
+        )
         JOBS[job_id]["items"] = items
     except Exception as e:
+        logger.exception("Erro no lote %s", job_id)
         JOBS[job_id]["status"] = "failed"
         JOBS[job_id]["stage"] = f"Erro no lote: {str(e)}"
+
+
+@app.post("/api/jobs/{job_id}/cancel")
+def cancel_job(job_id: str):
+    if job_id not in JOBS:
+        raise HTTPException(status_code=404, detail="Job não encontrado")
+    event = JOB_CANCEL_EVENTS.get(job_id)
+    if event:
+        event.set()
+    JOBS[job_id]["status"] = "cancelling"
+    JOBS[job_id]["stage"] = "Cancelamento solicitado..."
+    return {"job_id": job_id, "status": "cancelling"}
 
 
 @app.get("/api/jobs/{job_id}")
@@ -339,5 +405,5 @@ def index_page():
 
 
 def start_web_studio(port: int = 8000):
-    print(f"\n🌐 Iniciando AllSocialMidia Web Studio em http://localhost:{port}\n")
-    uvicorn.run(app, host="0.0.0.0", port=port)
+    logger.info("Iniciando AllSocialMidia Web Studio em http://127.0.0.1:%d", port)
+    uvicorn.run(app, host="127.0.0.1", port=port)

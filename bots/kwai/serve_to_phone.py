@@ -1,33 +1,37 @@
-import os
 import csv
-import socket
+import html
 import http.server
-import socketserver
+import os
 import shutil
+import socket
+import socketserver
+import zipfile
 
 # Configurações
 CSV_PATH = "data/cronograma_kwai.csv"
 SERVE_DIR = "web_export"
 PORT = 8080
 
+
 def get_local_ip():
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         # não precisa estar alcançável, só para pegar o IP da interface padrão
-        s.connect(('10.255.255.255', 1))
+        s.connect(("10.255.255.255", 1))
         IP = s.getsockname()[0]
     except Exception:
-        IP = '127.0.0.1'
+        IP = "127.0.0.1"
     finally:
         s.close()
     return IP
 
+
 def generate_html():
     # Sobe um diretório se estivermos em bots/kwai
     base_dir = os.getcwd()
-    if os.path.basename(base_dir) == 'kwai':
+    if os.path.basename(base_dir) == "kwai":
         base_dir = os.path.dirname(os.path.dirname(base_dir))
-    
+
     csv_full = os.path.join(base_dir, CSV_PATH)
     serve_full = os.path.join(base_dir, SERVE_DIR)
 
@@ -56,21 +60,20 @@ def generate_html():
         <h1>Postagens Kwai 🚀</h1>
     """
 
-    import zipfile
     zip_path = os.path.join(serve_full, "todos_os_videos.zip")
-    with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zipf:
-        with open(csv_full, mode='r', encoding='utf-8') as file:
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zipf:
+        with open(csv_full, mode="r", encoding="utf-8") as file:
             reader = csv.DictReader(file)
             for i, row in enumerate(reader):
-                video_path = row['caminho_midia']
-                video_name = os.path.basename(video_path)
-                full_text = row['texto']
-                data_post = f"{row['data']} às {row['hora']}"
-                
+                video_path = row["caminho_midia"]
+                if not os.path.exists(video_path):
+                    continue
+                full_text = html.escape(row["texto"])
+                data_post = html.escape(f"{row['data']} às {row['hora']}")
+
                 # Copiar o video para a pasta web
                 dest_video = os.path.join(serve_full, f"video_{i}.mp4")
                 shutil.copy2(video_path, dest_video)
-                # Adicionar ao zip
                 zipf.write(dest_video, arcname=f"video_{i}.mp4")
 
                 html_content += f"""
@@ -82,8 +85,8 @@ def generate_html():
                 """
 
     html_content = html_content.replace(
-        "<h1>Postagens Kwai 🚀</h1>", 
-        "<h1>Postagens Kwai 🚀</h1>\n<a href='todos_os_videos.zip' download='todos_os_videos.zip' style='display:block; background:#007aff; color:#fff; text-align:center; padding:15px; border-radius:8px; font-weight:bold; text-decoration:none; margin-bottom:20px; font-size:18px;'>📦 BAIXAR TODOS OS VÍDEOS (ZIP)</a>"
+        "<h1>Postagens Kwai 🚀</h1>",
+        "<h1>Postagens Kwai 🚀</h1>\n<a href='todos_os_videos.zip' download='todos_os_videos.zip' style='display:block; background:#007aff; color:#fff; text-align:center; padding:15px; border-radius:8px; font-weight:bold; text-decoration:none; margin-bottom:20px; font-size:18px;'>📦 BAIXAR TODOS OS VÍDEOS (ZIP)</a>",
     )
 
     html_content += """
@@ -96,21 +99,22 @@ def generate_html():
 
     return serve_full
 
+
 if __name__ == "__main__":
     print("Gerando painel para o seu iPhone...")
     serve_dir = generate_html()
     ip = get_local_ip()
-    
+
     os.chdir(serve_dir)
     handler = http.server.SimpleHTTPRequestHandler
-    
-    print("\n" + "="*50)
+
+    print("\n" + "=" * 50)
     print("✅ TUDO PRONTO! ✅")
-    print(f"Pegue o seu iPhone, abra o Safari e digite exatamente isso:")
+    print("Pegue o seu iPhone, abra o Safari e digite exatamente isso:")
     print(f"👉  http://{ip}:{PORT}  👈")
-    print("="*50 + "\n")
+    print("=" * 50 + "\n")
     print("Pressione Ctrl+C no terminal para desligar quando terminar de baixar tudo.")
-    
+
     with socketserver.TCPServer(("", PORT), handler) as httpd:
         try:
             httpd.serve_forever()

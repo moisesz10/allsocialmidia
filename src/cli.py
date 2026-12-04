@@ -1,15 +1,15 @@
 import argparse
-import os
 import sys
 
-from dotenv import load_dotenv
 from rich.console import Console
 from rich.panel import Panel
 from rich.prompt import IntPrompt, Prompt
 from rich.table import Table
 
 from src.audio import AVAILABLE_VOICES, EdgeTTSAudioGenerator
+from src.config import AppSettings
 from src.content import NICHE_PROMPTS, GeminiScriptGenerator
+from src.logging_config import configure_logging
 from src.media_fetcher import SmartMediaFetcher
 from src.models import VideoConfig
 from src.orchestrator import SocialMediaVideoStudio
@@ -36,10 +36,7 @@ def interactive_mode(studio: SocialMediaVideoStudio):
     for idx, n in enumerate(niches, 1):
         console.print(f"  [cyan]{idx}.[/cyan] {NICHE_PROMPTS[n]['name']} [dim]({n})[/dim]")
 
-    niche_idx = IntPrompt.ask(
-        "Selecione o número do nicho",
-        default=1,
-    )
+    niche_idx = IntPrompt.ask("Selecione o número do nicho", default=1)
     chosen_niche = niches[max(0, min(len(niches) - 1, niche_idx - 1))]
 
     custom_topic = Prompt.ask(
@@ -139,14 +136,30 @@ def show_result_table(results):
     )
 
 
-def build_studio() -> SocialMediaVideoStudio:
-    load_dotenv()
-    gemini_key = os.getenv("GEMINI_API_KEY")
-    pexels_key = os.getenv("PEXELS_API_KEY")
+def build_studio(settings: AppSettings | None = None) -> SocialMediaVideoStudio:
+    cfg = settings or AppSettings.from_env()
+    configure_logging(
+        level=cfg.log_level,
+        json_format=cfg.log_json,
+        secrets=[s for s in (cfg.gemini_api_key, cfg.pexels_api_key) if s],
+    )
 
-    script_gen = GeminiScriptGenerator(api_key=gemini_key)
-    audio_gen = EdgeTTSAudioGenerator()
-    media_fetcher = SmartMediaFetcher(pexels_api_key=pexels_key)
+    script_gen = GeminiScriptGenerator(
+        api_key=cfg.gemini_api_key,
+        model_name=cfg.gemini_model,
+        max_retries=cfg.max_retries,
+        retry_backoff_seconds=cfg.retry_backoff_seconds,
+    )
+    audio_gen = EdgeTTSAudioGenerator(
+        default_voice=cfg.default_voice,
+        max_retries=cfg.max_retries,
+        timeout_seconds=float(cfg.request_timeout_seconds * 2),
+    )
+    media_fetcher = SmartMediaFetcher(
+        pexels_api_key=cfg.pexels_api_key,
+        request_timeout=cfg.request_timeout_seconds,
+        max_download_bytes=cfg.max_download_bytes,
+    )
     video_comp = MoviePyVideoComposer()
 
     return SocialMediaVideoStudio(
@@ -169,6 +182,7 @@ def run_cli():
     parser.add_argument("--aspect-ratio", type=str, default="9:16", choices=["9:16", "16:9", "1:1"])
     parser.add_argument("--bgm", type=str, default="dark_stoic", help="Trilha sonora de fundo")
     parser.add_argument("--color", type=str, default="#FFE600", help="Cor de destaque das legendas")
+    parser.add_argument("--resume-dir", type=str, default=None, help="Diretório de lote para retomar")
 
     args = parser.parse_args()
 
@@ -184,7 +198,6 @@ def run_cli():
         interactive_mode(studio)
         return
 
-    # Modo flags direto
     ratio_res = {"9:16": (1080, 1920), "16:9": (1920, 1080), "1:1": (1080, 1080)}
     w, h = ratio_res.get(args.aspect_ratio, (1080, 1920))
 
@@ -203,6 +216,7 @@ def run_cli():
             custom_topics=[args.topic] if args.topic else None,
             voice=args.voice,
             config=config,
+            resume_dir=args.resume_dir,
         )
         show_result_table(results)
     else:

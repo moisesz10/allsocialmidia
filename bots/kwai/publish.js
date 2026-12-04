@@ -1,28 +1,19 @@
-const fs = require('fs');
 const puppeteer = require('puppeteer-core');
-const { parse } = require('csv-parse/sync');
-
-const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+const { sleep, log, parseFlags, loadAndValidateCsv } = require('../shared/bot_utils');
 
 async function runKwaiBot() {
-    console.log("Iniciando Bot do Kwai (Kwai Creator Center)...");
+    const flags = parseFlags(process.argv);
+    const csvPath = flags.positional.length > 0 ? flags.positional[0] : 'data/cronograma_kwai.csv';
 
-    const args = process.argv.slice(2);
-    const csvPath = args.length > 0 ? args[0] : 'data/cronograma_kwai.csv';
-    
-    if (!fs.existsSync(csvPath)) {
-        console.error(`Erro: Arquivo ${csvPath} não encontrado.`);
+    log('INFO', 'Iniciando Bot do Kwai (Kwai Creator Center)...', { csvPath, dryRun: flags.dryRun });
+
+    const records = loadAndValidateCsv(csvPath, ['tipo', 'data', 'hora', 'texto', 'caminho_midia'], !flags.dryRun);
+    log('INFO', `Foram encontrados ${records.length} vídeos válidos para enviar.`);
+
+    if (flags.dryRun) {
+        log('INFO', 'Modo DRY-RUN ativo: nenhuma publicação real será executada.', { count: records.length });
         return;
     }
-    
-    console.log(`Lendo arquivo CSV: ${csvPath}`);
-    const csvData = fs.readFileSync(csvPath, 'utf8');
-    const records = parse(csvData, {
-        columns: true,
-        skip_empty_lines: true
-    });
-
-    console.log(`Foram encontrados ${records.length} vídeos para enviar.`);
 
     const browser = await puppeteer.connect({
         browserURL: 'http://127.0.0.1:9222',
