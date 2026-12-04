@@ -22,3 +22,7 @@ line-ending = "auto"
 [tool.pyright]
 executionEnvironments = [{ root = "." }]
 extraPaths = ["."]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]

@@ -2,13 +2,28 @@ import logging
 import os
 import random
 from typing import List, Optional
+from urllib.parse import urlparse
 
 import numpy as np
 import requests
 
+from src.config import is_valid_api_key
 from src.interfaces import IMediaFetcher
 
 logger = logging.getLogger(__name__)
+
+ALLOWED_MEDIA_HOSTS = ("pexels.com", "videos.pexels.com", "player.vimeo.com")
+
+
+def _is_safe_media_url(url: Optional[str]) -> bool:
+    """Valida se a URL de download usa HTTPS e pertence a um host confiável."""
+    if not url:
+        return False
+    parsed = urlparse(url)
+    if parsed.scheme != "https" or not parsed.hostname:
+        return False
+    host = parsed.hostname.lower()
+    return any(host == allowed or host.endswith(f".{allowed}") for allowed in ALLOWED_MEDIA_HOSTS)
 
 
 class SmartMediaFetcher(IMediaFetcher):
@@ -18,10 +33,14 @@ class SmartMediaFetcher(IMediaFetcher):
         self,
         pexels_api_key: Optional[str] = None,
         local_dir: str = "assets/backgrounds",
+        request_timeout: int = 15,
+        max_download_bytes: int = 100 * 1024 * 1024,
     ):
         self.pexels_api_key = pexels_api_key or os.getenv("PEXELS_API_KEY")
         self.local_dir = local_dir
         self.cache_dir = os.path.join(local_dir, "cache")
+        self.request_timeout = request_timeout
+        self.max_download_bytes = max_download_bytes
         os.makedirs(self.cache_dir, exist_ok=True)
 
     def fetch_backgrounds(
@@ -33,17 +52,15 @@ class SmartMediaFetcher(IMediaFetcher):
         """Busca vídeos no Pexels se a chave existir; caso contrário, usa vídeos locais ou gera fundos dinâmicos."""
         selected_files: List[str] = []
 
-        # 1. Tentar buscar via Pexels API se configurada
-        if self.pexels_api_key and self.pexels_api_key != "sua_chave_pexels_aqui":
+        if is_valid_api_key(self.pexels_api_key):
             try:
                 for kw in keywords[:count]:
                     fetched = self._search_and_download_pexels(kw, orientation)
                     if fetched:
                         selected_files.append(fetched)
             except Exception as err:
-                logger.warning(f"Erro ao buscar no Pexels: {err}")
+                logger.warning("Erro ao buscar no Pexels: %s", err)
 
-        # 2. Se não encontrou o suficiente via API, pegar da biblioteca local
         if len(selected_files) < count:
             local_files = self._get_local_files()
             if local_files:
@@ -54,7 +71,6 @@ class SmartMediaFetcher(IMediaFetcher):
                     if len(selected_files) >= count:
                         break
 
-        # 3. Se ainda assim não houver nenhum arquivo, gerar um fundo procedural cinematográfico
         if not selected_files:
             procedural = self._generate_procedural_background()
             selected_files.append(procedural)
@@ -62,6 +78,8 @@ class SmartMediaFetcher(IMediaFetcher):
         return selected_files
 
     def _search_and_download_pexels(self, query: str, orientation: str) -> Optional[str]:
+        if not self.pexels_api_key:
+            return None
         headers = {"Authorization": self.pexels_api_key}
         url = "https://api.pexels.com/videos/search"
         params = {
@@ -71,8 +89,9 @@ class SmartMediaFetcher(IMediaFetcher):
             "size": "medium",
         }
 
-        resp = requests.get(url, headers=headers, params=params, timeout=10)
+        resp = requests.get(url, headers=headers, params=params, timeout=self.request_timeout)
         if resp.status_code != 200:
+            logger.warning("Pexels API retornou status %s para query '%s'", resp.status_code, query)
             return None
 
         data = resp.json()
@@ -80,11 +99,9 @@ class SmartMediaFetcher(IMediaFetcher):
         if not videos:
             return None
 
-        # Escolhe um vídeo da lista
         chosen = random.choice(videos)
         video_files = chosen.get("video_files", [])
 
-        # Procura por resolução adequada (HD 720p ou 1080p)
         best_file = None
         for vf in video_files:
             if vf.get("quality") == "hd" or (vf.get("width", 0) >= 720):
@@ -97,48 +114,69 @@ class SmartMediaFetcher(IMediaFetcher):
             return None
 
         link = best_file.get("link")
+        if not _is_safe_media_url(link):
+            logger.warning("URL de mídia rejeitada por validação de segurança: %s", link)
+            return None
+
         video_id = chosen.get("id")
         file_path = os.path.join(self.cache_dir, f"pexels_{video_id}.mp4")
 
-        if os.path.exists(file_path):
+        if os.path.exists(file_path) and os.path.getsize(file_path) > 0:
             return file_path
 
-        # Baixar o clipe
-        logger.info(f"Baixando B-Roll do Pexels: '{query}'...")
-        r = requests.get(link, stream=True, timeout=20)
-        if r.status_code == 200:
-            with open(file_path, "wb") as f:
-                for chunk in r.iter_content(chunk_size=1024 * 1024):
-                    if chunk:
-                        f.write(chunk)
+        logger.info("Baixando B-Roll do Pexels: '%s'...", query)
+        part_path = f"{file_path}.part"
+        downloaded_bytes = 0
+        try:
+            with requests.get(link, stream=True, timeout=self.request_timeout + 10) as r:
+                if r.status_code != 200:
+                    return None
+                with open(part_path, "wb") as f:
+                    for chunk in r.iter_content(chunk_size=256 * 1024):
+                        if chunk:
+                            downloaded_bytes += len(chunk)
+                            if downloaded_bytes > self.max_download_bytes:
+                                raise ValueError("Download excedeu o limite máximo permitido.")
+                            f.write(chunk)
+            if downloaded_bytes == 0:
+                raise ValueError("Arquivo baixado está vazio.")
+            os.replace(part_path, file_path)
             return file_path
-
-        return None
+        except Exception as err:
+            logger.warning("Falha no download de B-Roll '%s': %s", query, err)
+            if os.path.exists(part_path):
+                try:
+                    os.remove(part_path)
+                except OSError:
+                    pass
+            return None
 
     def _get_local_files(self) -> List[str]:
         valid_exts = (".mp4", ".mov", ".mkv", ".avi")
         files = []
+        if not os.path.exists(self.local_dir):
+            return files
         for root, _, filenames in os.walk(self.local_dir):
             for name in filenames:
                 if name.lower().endswith(valid_exts):
-                    files.append(os.path.join(root, name))
+                    full_path = os.path.join(root, name)
+                    if os.path.getsize(full_path) > 0:
+                        files.append(full_path)
         return files
 
     def _generate_procedural_background(self) -> str:
         """Gera um clipe de fundo dinâmico e cinematográfico com gradiente de partículas se nenhum vídeo existir."""
         output_file = os.path.join(self.cache_dir, "procedural_dark_bg.mp4")
-        if os.path.exists(output_file):
+        if os.path.exists(output_file) and os.path.getsize(output_file) > 0:
             return output_file
 
         from moviepy.editor import VideoClip
 
         def make_frame(t):
-            # Cria um gradiente escuro dinâmico em movimento
             h, w = 1920, 1080
             y = np.linspace(0, 1, h)[:, None]
             x = np.linspace(0, 1, w)[None, :]
 
-            # Cores suaves e profundas (tons de carvão, azul marinho e vinho)
             r = 15 + 15 * np.sin(y * 3 + t * 0.4)
             g = 18 + 12 * np.cos(x * 2 + t * 0.3)
             b = 28 + 20 * np.sin((x + y) * 2 + t * 0.5)
@@ -149,13 +187,21 @@ class SmartMediaFetcher(IMediaFetcher):
             frame[:, :, 2] = np.clip(b, 0, 255).astype(np.uint8)
             return frame
 
-        clip = VideoClip(make_frame, duration=15.0)
-        clip.write_videofile(
-            output_file,
-            fps=24,
-            codec="libx264",
-            audio=False,
-            verbose=False,
-            logger=None,
-        )
+        clip = None
+        try:
+            clip = VideoClip(make_frame, duration=15.0)
+            clip.write_videofile(
+                output_file,
+                fps=24,
+                codec="libx264",
+                audio=False,
+                verbose=False,
+                logger=None,
+            )
+        finally:
+            if clip is not None:
+                try:
+                    clip.close()
+                except Exception:
+                    pass
         return output_file

@@ -1,5 +1,7 @@
 {
   "scripts": {
+    "test": "node --test tests/node/*.test.js",
+    "check:js": "node --check bots/shared/bot_utils.js && node --check bots/instagram/publish.js && node --check bots/instagram/mass_action.js && node --check bots/kwai/publish.js",
     "bot:instagram": "node bots/instagram/publish.js",
     "bot:youtube:shorts": ".venv/bin/python bots/youtube/publish_shorts.py",
     "bot:youtube:longs": ".venv/bin/python bots/youtube/publish_longs.py",

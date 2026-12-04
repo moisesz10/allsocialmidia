@@ -1,5 +1,8 @@
 import asyncio
+import concurrent.futures
+import logging
 import os
+import time
 from typing import List
 
 import edge_tts
@@ -7,6 +10,8 @@ from moviepy.editor import AudioFileClip
 
 from src.interfaces import IAudioGenerator
 from src.models import AudioResult, WordTiming
+
+logger = logging.getLogger(__name__)
 
 AVAILABLE_VOICES = {
     "pt-BR-AntonioNeural": "Antonio (PT-BR, Profundo & Sério)",
@@ -20,11 +25,29 @@ AVAILABLE_VOICES = {
 }
 
 
+def _run_coro_sync(coro):
+    """Executa uma corrotina com segurança mesmo se já houver um event loop ativo."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, coro).result()
+
+
 class EdgeTTSAudioGenerator(IAudioGenerator):
     """Gerador de áudio neural de alta qualidade com extração de minutagem por palavra."""
 
-    def __init__(self, default_voice: str = "pt-BR-AntonioNeural"):
+    def __init__(
+        self,
+        default_voice: str = "pt-BR-AntonioNeural",
+        max_retries: int = 3,
+        timeout_seconds: float = 60.0,
+    ):
         self.default_voice = default_voice
+        self.max_retries = max(1, max_retries)
+        self.timeout_seconds = max(5.0, timeout_seconds)
 
     def generate(
         self,
@@ -36,34 +59,74 @@ class EdgeTTSAudioGenerator(IAudioGenerator):
         output_subs: str = "output/temp_subs.srt",
     ) -> AudioResult:
         """Gera o áudio, salva o arquivo e extrai a minutagem de cada palavra."""
+        clean_text = (text or "").strip()
+        if not clean_text:
+            raise ValueError("O texto para narração TTS não pode estar vazio.")
+
         chosen_voice = voice or self.default_voice
         os.makedirs(os.path.dirname(output_audio) or ".", exist_ok=True)
         os.makedirs(os.path.dirname(output_subs) or ".", exist_ok=True)
 
-        words_timing = asyncio.run(
-            self._generate_speech_async(
-                text=text,
-                voice=chosen_voice,
-                rate=rate,
-                pitch=pitch,
-                audio_path=output_audio,
-                srt_path=output_subs,
-            )
-        )
+        temp_audio = f"{output_audio}.part"
+        words_timing: List[WordTiming] = []
+        last_err: Exception | None = None
+
+        for attempt in range(1, self.max_retries + 1):
+            try:
+                words_timing = _run_coro_sync(
+                    asyncio.wait_for(
+                        self._generate_speech_async(
+                            text=clean_text,
+                            voice=chosen_voice,
+                            rate=rate,
+                            pitch=pitch,
+                            audio_path=temp_audio,
+                            srt_path=output_subs,
+                        ),
+                        timeout=self.timeout_seconds,
+                    )
+                )
+                if not os.path.exists(temp_audio) or os.path.getsize(temp_audio) == 0:
+                    raise RuntimeError("Arquivo de áudio gerado está vazio.")
+                os.replace(temp_audio, output_audio)
+                break
+            except Exception as err:
+                last_err = err
+                if os.path.exists(temp_audio):
+                    try:
+                        os.remove(temp_audio)
+                    except OSError:
+                        pass
+                logger.warning(
+                    "Tentativa %d/%d de geração TTS falhou: %s",
+                    attempt,
+                    self.max_retries,
+                    err,
+                )
+                if attempt < self.max_retries:
+                    time.sleep(1.5 * attempt)
+        else:
+            raise RuntimeError(f"Falha ao gerar áudio Edge-TTS após {self.max_retries} tentativas: {last_err}")
 
         duration = 0.0
         if os.path.exists(output_audio):
+            clip = None
             try:
                 clip = AudioFileClip(output_audio)
-                duration = float(clip.duration)
-                clip.close()
-            except Exception:
+                duration = float(clip.duration or 0.0)
+            except Exception as err:
+                logger.warning("Não foi possível ler duração via AudioFileClip: %s", err)
                 if words_timing:
                     duration = words_timing[-1].end + 0.3
+            finally:
+                if clip is not None:
+                    try:
+                        clip.close()
+                    except Exception:
+                        pass
 
-        # Se não capturou nenhuma palavra ou a duração for maior que as palavras
         if not words_timing and duration > 0:
-            words_timing = self._estimate_word_timings(text, 0.0, duration)
+            words_timing = self._estimate_word_timings(clean_text, 0.0, duration)
 
         return AudioResult(
             audio_path=output_audio,
@@ -112,13 +175,12 @@ class EdgeTTSAudioGenerator(IAudioGenerator):
                         sentence_words = self._estimate_word_timings(chunk["text"], start_sec, duration_sec)
                         words_timing.extend(sentence_words)
 
-        # Salva o arquivo SRT gerado pelo edge-tts
         try:
             srt_content = submaker.get_srt()
             with open(srt_path, "w", encoding="utf-8") as srt_file:
                 srt_file.write(srt_content)
-        except Exception:
-            pass
+        except Exception as err:
+            logger.debug("Aviso ao salvar SRT do edge-tts: %s", err)
 
         return words_timing
 

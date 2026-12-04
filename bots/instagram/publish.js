@@ -1,24 +1,19 @@
-const fs = require('fs');
 const puppeteer = require('puppeteer-core');
-const { parse } = require('csv-parse/sync');
-
-// Utilitário para pausar a execução
-const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+const { sleep, log, parseFlags, loadAndValidateCsv } = require('../shared/bot_utils');
 
 async function runInstagramBot() {
-    console.log("Iniciando Bot do Instagram (Meta Business Suite)...");
+    const flags = parseFlags(process.argv);
+    const csvPath = flags.positional.length > 0 ? flags.positional[0] : 'data/cronograma_instagram.csv';
 
-    const args = process.argv.slice(2);
-    const csvPath = args.length > 0 ? args[0] : 'data/cronograma_instagram.csv';
-    
-    console.log(`Lendo arquivo CSV: ${csvPath}`);
-    const csvData = fs.readFileSync(csvPath, 'utf8');
-    const records = parse(csvData, {
-        columns: true,
-        skip_empty_lines: true
-    });
+    log('INFO', 'Iniciando Bot do Instagram (Meta Business Suite)...', { csvPath, dryRun: flags.dryRun });
 
-    console.log(`Foram encontrados ${records.length} posts para agendar.`);
+    const records = loadAndValidateCsv(csvPath, ['tipo', 'data', 'hora', 'texto', 'caminho_midia'], !flags.dryRun);
+    log('INFO', `Foram encontrados ${records.length} posts válidos para agendar.`);
+
+    if (flags.dryRun) {
+        log('INFO', 'Modo DRY-RUN ativo: nenhuma publicação real será executada.', { count: records.length });
+        return;
+    }
 
     const browser = await puppeteer.connect({
         browserURL: 'http://127.0.0.1:9222',
