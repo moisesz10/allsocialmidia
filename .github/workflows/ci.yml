@@ -37,7 +37,7 @@ jobs:
         run: ruff format --check .
 
       - name: Run Python test suite
-        run: pytest -v
+        run: python -m pytest -v
 
   node-ci:
     runs-on: ubuntu-latest
